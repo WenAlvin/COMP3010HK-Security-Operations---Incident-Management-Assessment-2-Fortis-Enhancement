@@ -71,10 +71,14 @@ if ($LASTEXITCODE -ne 0) {
         Invoke-Native { & $venvPy -c "import llama_cpp" 2>$null } | Out-Null
         return ($LASTEXITCODE -eq 0)
     }
-
+    function Remove-BrokenLlama {
+    # Best-effort cleanup. pip warns on stderr when the package is absent;
+    # that must not abort setup under EAP=Stop on PS 5.1.
+    Invoke-Native { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null } | Out-Null
+    }
+    
     if (Test-Path "$venvPy") {
-        & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null | Out-Null
-        $LASTEXITCODE = 0
+        Remove-BrokenLlama
     }
 
     if ($hasNvidia) {
@@ -86,8 +90,7 @@ if ($LASTEXITCODE -ne 0) {
             Write-Host "  [ok] Engine installed (GPU-accelerated)"
         } else {
             Write-Host "       CUDA wheel failed to install or import - cleaning up and trying the CPU wheel..."
-            & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null | Out-Null
-            $LASTEXITCODE = 0
+            Remove-BrokenLlama
         }
     }
     if (-not $ok) {
@@ -98,8 +101,7 @@ if ($LASTEXITCODE -ne 0) {
             Write-Host "  [ok] Engine installed (CPU)"
         } else {
             Write-Host "       CPU wheel unavailable - cleaning up and trying PyPI (may build from source)..."
-            & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null | Out-Null
-            $LASTEXITCODE = 0
+            Remove-BrokenLlama
         }
     }
     if (-not $ok) {
