@@ -209,7 +209,6 @@ def chunk_text_enriched(text: str, filename: str) -> List[str]:
     markers = list(_PAGE_MARKER_RE.finditer(text))
     if not markers:
         return [f"[From {filename}]\n{chunk}" for chunk in chunks]
-    last_marker_end = markers[-1].end()
     enriched = []
     cursor = 0
     for chunk in chunks:
@@ -219,10 +218,22 @@ def chunk_text_enriched(text: str, filename: str) -> List[str]:
         end = start + len(chunk)
         cursor = end
         label = _page_span_label(text, start, end, markers)
-        if not label and start < last_marker_end:
-            # chunk sits between markers (leading intro) or trailing overlap;
-            # attribute it to the nearest preceding marker
-            label = _page_span_label(text, last_marker_end - 1, last_marker_end, markers)
+        if not label:
+            # Body text often sits strictly between markers (the marker line
+            # is in an earlier paragraph, or a hard split dropped it). Attribute
+            # the chunk to the nearest preceding marker, including text that
+            # follows the last marker in the document. Text before the first
+            # marker stays unlabeled.
+            preceding = None
+            for match in markers:
+                if match.end() <= start:
+                    preceding = match
+                else:
+                    break
+            if preceding is not None:
+                label = _page_span_label(
+                    text, preceding.start(), preceding.end(), markers
+                )
         header = f"[From {filename} — {label}]" if label else f"[From {filename}]"
         enriched.append(f"{header}\n{chunk}")
     return enriched

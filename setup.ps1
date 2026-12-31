@@ -56,8 +56,46 @@ if ($LASTEXITCODE -ne 0) {
 # 4. llama-cpp-python: prebuilt CUDA wheel if GPU, else prebuilt CPU wheel
 #    (never builds from source - that needs MSVC/CMake which we can't assume)
 $marker = Join-Path $PSScriptRoot ".llama-cuda-ok"
-$haveLlama = Invoke-Native { & $venvPy -c "import llama_cpp" 2>$null }
-if ($LASTEXITCODE -ne 0) {
+
+# Import alone is not enough: some wheels import and then crash in
+# llama_backend_init with an illegal CPU instruction. Probe in a child
+# process so that crash cannot take setup down with it.
+function Test-LlamaBackend {
+    Invoke-Native { & $venvPy -c "import llama_cpp; llama_cpp.llama_backend_init()" 2>$null } | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+function Test-LlamaGpu {
+    Invoke-Native { & $venvPy -c "import llama_cpp, sys; sys.exit(0 if llama_cpp.llama_supports_gpu_offload() else 1)" 2>$null } | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+function Remove-BrokenLlama {
+    # Best-effort cleanup. pip warns on stderr when the package is absent;
+    # that must not abort setup under EAP=Stop on PS 5.1.
+    Invoke-Native { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null } | Out-Null
+}
+function Install-WorkingLlama([string]$IndexUrl) {
+    # Latest first, then older wheels. A newer build can import and still
+    # die during backend init on CPUs that lack the instructions it was built for.
+    $specs = @("llama-cpp-python")
+    foreach ($patch in 37..20) { $specs += "llama-cpp-python==0.3.$patch" }
+    foreach ($spec in $specs) {
+        Remove-BrokenLlama
+        & $venvPy -m pip install --disable-pip-version-check --quiet --only-binary :all: $spec --extra-index-url $IndexUrl
+        if (Test-LlamaBackend) { return $true }
+        Write-Host "       $spec did not start on this CPU - trying an older wheel..."
+    }
+    return $false
+}
+function Sync-CudaMarker {
+    if ((Test-LlamaBackend) -and (Test-LlamaGpu)) {
+        New-Item -ItemType File -Path $marker -Force | Out-Null
+    } elseif (Test-Path $marker) {
+        Remove-Item $marker -Force
+    }
+}
+
+$haveLlama = Test-LlamaBackend
+if (-not $haveLlama) {
     $hasNvidia = $false
     try {
         $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
@@ -67,37 +105,28 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "  [..] Installing the local AI engine (llama.cpp, ~200 MB)..."
     $ok = $false
 
-    function Test-LlamaImport {
-        Invoke-Native { & $venvPy -c "import llama_cpp" 2>$null } | Out-Null
-        return ($LASTEXITCODE -eq 0)
-    }
-    function Remove-BrokenLlama {
-    # Best-effort cleanup. pip warns on stderr when the package is absent;
-    # that must not abort setup under EAP=Stop on PS 5.1.
-    Invoke-Native { & $venvPy -m pip uninstall --disable-pip-version-check --yes llama_cpp_python 2>$null } | Out-Null
-    }
-    
     if (Test-Path "$venvPy") {
         Remove-BrokenLlama
     }
 
     if ($hasNvidia) {
         Write-Host "       NVIDIA GPU detected - trying the CUDA wheel first..."
-        & $venvPy -m pip install --disable-pip-version-check --quiet --only-binary :all: llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124
-        if ((Test-LlamaImport)) { $ok = $true }
-        if ($ok) {
-            New-Item -ItemType File -Path $marker -Force | Out-Null
-            Write-Host "  [ok] Engine installed (GPU-accelerated)"
+        if (Install-WorkingLlama "https://abetlen.github.io/llama-cpp-python/whl/cu124") {
+            $ok = $true
+            if (Test-LlamaGpu) {
+                Write-Host "  [ok] Engine installed (GPU-accelerated)"
+            } else {
+                Write-Host "  [ok] Engine installed (CUDA wheel started, GPU offload unavailable)"
+            }
         } else {
-            Write-Host "       CUDA wheel failed to install or import - cleaning up and trying the CPU wheel..."
+            Write-Host "       CUDA wheel failed to install or start - cleaning up and trying the CPU wheel..."
             Remove-BrokenLlama
         }
     }
     if (-not $ok) {
         Write-Host "       Trying the prebuilt CPU wheel (llama.cpp CPU index)..."
-        & $venvPy -m pip install --disable-pip-version-check --quiet --only-binary :all: llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-        if ((Test-LlamaImport)) { $ok = $true }
-        if ($ok) {
+        if (Install-WorkingLlama "https://abetlen.github.io/llama-cpp-python/whl/cpu") {
+            $ok = $true
             Write-Host "  [ok] Engine installed (CPU)"
         } else {
             Write-Host "       CPU wheel unavailable - cleaning up and trying PyPI (may build from source)..."
@@ -117,7 +146,7 @@ if ($LASTEXITCODE -ne 0) {
         if ($hasMsvc) {
             Write-Host "       No prebuilt wheel - compiling from source with the detected MSVC toolchain (needs CMake+nmake)..."
             & $venvPy -m pip install --disable-pip-version-check --quiet llama-cpp-python
-            if ((Test-LlamaImport)) { $ok = $true }
+            if (Test-LlamaBackend) { $ok = $true }
         }
         if ($ok) {
             Write-Host "  [ok] Engine installed (CPU, built from source)"
@@ -131,9 +160,10 @@ if ($LASTEXITCODE -ne 0) {
             exit 1
         }
     }
+    Sync-CudaMarker
 } else {
     Write-Host "  [ok] AI engine present"
-    if (-not (Test-Path $marker)) { New-Item -ItemType File -Path $marker -Force | Out-Null }
+    Sync-CudaMarker
 }
 
 # 5. offline self-test (fast, no model download)

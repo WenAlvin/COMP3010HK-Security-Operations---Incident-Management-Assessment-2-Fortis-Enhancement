@@ -218,6 +218,32 @@ def test_chunk_text_enriched_multipage_headers():
     assert "pages 2-3" in chunks[1].split("\n")[0]
 
 
+def test_chunk_text_enriched_labels_body_with_preceding_page(monkeypatch):
+    """Paragraphs that do not themselves contain a page marker must cite the
+    page they follow, not the last page in the document and not nothing."""
+    monkeypatch.setattr(config.settings, "chunk_size_tokens", 40)
+    monkeypatch.setattr(config.settings, "chunk_overlap_tokens", 0)
+    page1_body = "beta " * 30
+    page2_body = "delta " * 30
+    text = "\n\n".join([
+        "cover letter before any page marker",
+        "--- Page 1 ---\n" + ("alpha " * 30),
+        page1_body,
+        "--- Page 2 ---\n" + ("gamma " * 30),
+        page2_body,
+    ])
+
+    chunks = ingestion.chunk_text_enriched(text, "doc.pdf")
+    cover = next(c for c in chunks if "cover letter" in c)
+    beta = next(c for c in chunks if c.split("\n", 1)[1].startswith("beta "))
+    delta = next(c for c in chunks if c.split("\n", 1)[1].startswith("delta "))
+
+    assert cover.split("\n")[0] == "[From doc.pdf]"
+    assert "page 1" in beta.split("\n")[0]
+    assert "page 2" not in beta.split("\n")[0]
+    assert "page 2" in delta.split("\n")[0]
+
+
 def test_chunk_text_enriched_sanitizes_hostile_filename():
     chunks = ingestion.chunk_text_enriched("plain only", "we\r\nird\x00name.txt")
     header = chunks[0].split("\n")[0]

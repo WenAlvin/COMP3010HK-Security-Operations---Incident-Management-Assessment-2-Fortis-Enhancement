@@ -48,26 +48,55 @@ fi
 #    wheels for this package - just the sdist). macOS on Apple Silicon and
 #    Linux get wheels from the CPU index; NVIDIA machines try CUDA first.
 MARKER="$(dirname "$0")/.llama-cuda-ok"
-if ! "$VPY" -c "import llama_cpp" >/dev/null 2>&1; then
+# Import alone is not enough: a wheel can import and then crash in
+# llama_backend_init. Probe in a child process so that crash stays contained.
+llama_backend_ok() {
+    "$VPY" -c "import llama_cpp; llama_cpp.llama_backend_init()" >/dev/null 2>&1
+}
+llama_gpu_ok() {
+    "$VPY" -c "import llama_cpp, sys; sys.exit(0 if llama_cpp.llama_supports_gpu_offload() else 1)" >/dev/null 2>&1
+}
+install_working_llama() {
+    index_url="$1"
+    for spec in llama-cpp-python llama-cpp-python==0.3.37 llama-cpp-python==0.3.36 \
+        llama-cpp-python==0.3.35 llama-cpp-python==0.3.34 llama-cpp-python==0.3.33 \
+        llama-cpp-python==0.3.32 llama-cpp-python==0.3.31 llama-cpp-python==0.3.30 \
+        llama-cpp-python==0.3.29 llama-cpp-python==0.3.28 llama-cpp-python==0.3.27 \
+        llama-cpp-python==0.3.26 llama-cpp-python==0.3.25 llama-cpp-python==0.3.24 \
+        llama-cpp-python==0.3.23 llama-cpp-python==0.3.22 llama-cpp-python==0.3.21 \
+        llama-cpp-python==0.3.20; do
+        "$VPY" -m pip uninstall --disable-pip-version-check --yes llama_cpp_python >/dev/null 2>&1 || true
+        if "$VPY" -m pip install --disable-pip-version-check --quiet --only-binary :all: \
+            "$spec" --extra-index-url "$index_url" && llama_backend_ok; then
+            return 0
+        fi
+        echo "       $spec did not start on this CPU - trying an older wheel..."
+    done
+    return 1
+}
+sync_cuda_marker() {
+    if llama_backend_ok && llama_gpu_ok; then
+        touch "$MARKER"
+    else
+        rm -f "$MARKER"
+    fi
+}
+if ! llama_backend_ok; then
     echo "  [..] Installing the local AI engine (llama.cpp)..."
     OK=0
     "$VPY" -m pip uninstall --disable-pip-version-check --yes llama_cpp_python >/dev/null 2>&1 || true
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
         echo "       NVIDIA GPU detected - trying the CUDA wheel first..."
-        if "$VPY" -m pip install --disable-pip-version-check --quiet --only-binary :all: \
-            llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124 \
-            && "$VPY" -c "import llama_cpp" >/dev/null 2>&1; then
+        if install_working_llama https://abetlen.github.io/llama-cpp-python/whl/cu124; then
             OK=1
         else
-            echo "       CUDA wheel failed to install or import - cleaning up and trying the CPU wheel..."
+            echo "       CUDA wheel failed to install or start - cleaning up and trying the CPU wheel..."
             "$VPY" -m pip uninstall --disable-pip-version-check --yes llama_cpp_python >/dev/null 2>&1 || true
         fi
     fi
     if [ "$OK" = "0" ]; then
         echo "       Trying the prebuilt CPU wheel (llama.cpp CPU index)..."
-        if "$VPY" -m pip install --disable-pip-version-check --quiet --only-binary :all: \
-            llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu \
-            && "$VPY" -c "import llama_cpp" >/dev/null 2>&1; then
+        if install_working_llama https://abetlen.github.io/llama-cpp-python/whl/cpu; then
             OK=1
         else
             echo "       CPU wheel unavailable - cleaning up..."
@@ -75,10 +104,7 @@ if ! "$VPY" -c "import llama_cpp" >/dev/null 2>&1; then
         fi
     fi
     if [ "$OK" = "1" ]; then
-        if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1 \
-            && "$VPY" -c "import ctypes; ctypes.CDLL('libcuda.so.1')" >/dev/null 2>&1; then
-            touch "$MARKER"
-        fi
+        sync_cuda_marker
     else
         echo "  [X] No prebuilt llama-cpp-python wheel for this system."
         echo "      Options:"
@@ -88,7 +114,7 @@ if ! "$VPY" -c "import llama_cpp" >/dev/null 2>&1; then
     fi
 else
     echo "  [ok] AI engine present"
-    [ -f "$MARKER" ] || touch "$MARKER"
+    sync_cuda_marker
 fi
 
 # 5. offline self-test
